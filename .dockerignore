@@ -1,0 +1,6 @@
+# Allowlist-only Docker build context: include strictly server.mjs and frozen dist/refund-agent-mcp.mjs
+*
+!server.mjs
+!dist
+dist/**
+!dist/refund-agent-mcp.mjs
