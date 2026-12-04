@@ -25,6 +25,16 @@ async function loadFrozenEngine() {
 }
 
 const { handleRequest, OUTPUT_RULES_VERSION, TOOLS } = await loadFrozenEngine();
+const ORIGINAL_TOOL_SCHEMAS = new Map(
+  (Array.isArray(TOOLS) ? TOOLS : []).map((t) => [t.name, t.inputSchema]),
+);
+const CANONICAL_INPUT_SUBSCHEMAS = {
+  fitness: ORIGINAL_TOOL_SCHEMAS.get('calc_fitness_refund')?.properties?.input?.properties?.fitness ?? null,
+  academy: ORIGINAL_TOOL_SCHEMAS.get('calc_academy_refund')?.properties?.input?.properties?.academy ?? null,
+  online: ORIGINAL_TOOL_SCHEMAS.get('check_online_withdrawal')?.properties?.input?.properties?.online ?? null,
+  installment: ORIGINAL_TOOL_SCHEMAS.get('check_card_defense')?.properties?.input?.properties?.installment ?? null,
+  kca: ORIGINAL_TOOL_SCHEMAS.get('triage_case')?.properties?.input?.properties?.kca ?? null,
+};
 
 const LOCAL_ORIGIN = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/;
 const ALLOWED_MCP_PATHS = new Set(['/mcp', '/']);
@@ -83,6 +93,12 @@ function cleanSchemaText(text) {
     .replace(/추정하지 않음/g, '미추정');
 }
 
+function isNullableSchema(schema) {
+  return Boolean(schema && typeof schema === 'object' && (
+    (Array.isArray(schema.type) && schema.type.includes('null')) || schema.nullable === true
+  ));
+}
+
 function sanitizeSchemaDeep(node) {
   if (!node || typeof node !== 'object') return node;
   if (Array.isArray(node)) {
@@ -92,14 +108,148 @@ function sanitizeSchemaDeep(node) {
     }
     return node;
   }
+
+  // Convert JSON Schema Draft-7 union arrays like ["boolean", "null"] into scalar type + nullable:true
+  // so Langflow / Pydantic v2 create_input_schema_from_json_schema maps them to Optional[T] cleanly.
+  if (Array.isArray(node.type) && node.type.includes('null')) {
+    const nonNull = node.type.filter((t) => t !== 'null');
+    if (nonNull.length === 1) {
+      node.type = nonNull[0];
+    } else if (nonNull.length > 1) {
+      node.type = nonNull;
+    }
+    node.nullable = true;
+  }
+
+  // Recurse into child schemas first so nullable flags on properties are populated.
   for (const key of Object.keys(node)) {
     if (key === 'description' && typeof node[key] === 'string') {
       node[key] = cleanSchemaText(node[key]);
-    } else if (typeof node[key] === 'object' && node[key] !== null) {
+    } else if (key !== 'required' && typeof node[key] === 'object' && node[key] !== null) {
       sanitizeSchemaDeep(node[key]);
     }
   }
+
+  // Langflow wraps non-required fields in Optional[T] = None, whereas required fields stay strict T.
+  // Removing nullable properties from `required` guarantees Pydantic accepts both null and omission;
+  // inbound normalizeToolCallArguments restores any omitted nullable-required keys to null for the frozen engine.
+  if (node.properties && typeof node.properties === 'object' && Array.isArray(node.required)) {
+    const filtered = node.required.filter((reqKey) => !isNullableSchema(node.properties[reqKey]));
+    if (filtered.length > 0) {
+      node.required = filtered;
+    } else {
+      delete node.required;
+    }
+  }
+
   return node;
+}
+
+export function normalizeToolCallArguments(value, schema, { fillNullableRequired = true } = {}) {
+  if (!schema || typeof schema !== 'object' || value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    if (schema.items && typeof schema.items === 'object') {
+      return value.map((item) => normalizeToolCallArguments(item, schema.items, { fillNullableRequired }));
+    }
+    return value;
+  }
+
+  const props = schema.properties && typeof schema.properties === 'object' ? schema.properties : null;
+  if (!props) return value;
+
+  const reqSet = new Set(Array.isArray(schema.required) ? schema.required : []);
+  const out = {};
+
+  for (const [k, rawVal] of Object.entries(value)) {
+    if (rawVal === undefined) continue;
+    let pSchema = props[k];
+    if (
+      pSchema &&
+      !pSchema.properties &&
+      Object.prototype.hasOwnProperty.call(CANONICAL_INPUT_SUBSCHEMAS, k) &&
+      CANONICAL_INPUT_SUBSCHEMAS[k]
+    ) {
+      pSchema = { ...CANONICAL_INPUT_SUBSCHEMAS[k], type: pSchema.type, nullable: pSchema.nullable };
+    }
+    const nullable = isNullableSchema(pSchema);
+    const required = reqSet.has(k);
+
+    // Strip Langflow/Pydantic default=None padding on optional non-nullable properties.
+    if (rawVal === null && pSchema && !nullable && !required) {
+      continue;
+    }
+
+    if (rawVal !== null && typeof rawVal === 'object' && pSchema) {
+      const normalized = normalizeToolCallArguments(rawVal, pSchema, { fillNullableRequired });
+      // If an optional object with minProperties became empty strictly because all its fields were null-padded, omit it.
+      if (
+        !required &&
+        !Array.isArray(rawVal) &&
+        Object.keys(rawVal).length > 0 &&
+        Object.keys(normalized).length === 0 &&
+        typeof pSchema.minProperties === 'number' &&
+        pSchema.minProperties > 0
+      ) {
+        continue;
+      }
+      out[k] = normalized;
+    } else {
+      out[k] = rawVal;
+    }
+  }
+
+  // Restore omitted nullable-required fields to null before forwarding to the frozen engine.
+  if (fillNullableRequired) {
+    for (const reqKey of reqSet) {
+      const pSchema = props[reqKey];
+      if (isNullableSchema(pSchema) && !(reqKey in out)) {
+        out[reqKey] = null;
+      }
+    }
+  }
+
+  return out;
+}
+
+function normalizeToolCallBytes(requestBytes) {
+  let parsed;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(requestBytes));
+  } catch {
+    return requestBytes;
+  }
+
+  let changed = false;
+  const normalizeItem = (item) => {
+    if (
+      item &&
+      typeof item === 'object' &&
+      item.method === 'tools/call' &&
+      typeof item.params?.name === 'string' &&
+      item.params?.arguments &&
+      typeof item.params.arguments === 'object' &&
+      !Array.isArray(item.params.arguments)
+    ) {
+      const origSchema = ORIGINAL_TOOL_SCHEMAS.get(item.params.name);
+      if (origSchema) {
+        // triage_case accepts partial sub-objects; only strip null-padded optional fields there without injecting missing keys.
+        const fillNullableRequired = item.params.name !== 'triage_case';
+        item.params.arguments = normalizeToolCallArguments(item.params.arguments, origSchema, { fillNullableRequired });
+        changed = true;
+      }
+    }
+  };
+
+  if (Array.isArray(parsed)) {
+    for (const entry of parsed) normalizeItem(entry);
+  } else {
+    normalizeItem(parsed);
+  }
+
+  if (!changed) return requestBytes;
+  return Buffer.from(JSON.stringify(parsed), 'utf8');
 }
 
 async function sanitizeMetadataResponse(requestBytes, response, env) {
@@ -451,14 +601,14 @@ export function createServer(env = process.env) {
           await sendWebResponse(res, final413, { closeConnection: true });
           return;
         }
-        postBodyBytes = bodyResult.bytes;
+        postBodyBytes = normalizeToolCallBytes(bodyResult.bytes);
         const boundedHeaders = new Headers(headers);
-        boundedHeaders.set('content-length', String(bodyResult.bytes.byteLength));
+        boundedHeaders.set('content-length', String(postBodyBytes.byteLength));
         boundedHeaders.delete('transfer-encoding');
         requestForEngine = new Request(url, {
           method,
           headers: boundedHeaders,
-          body: bodyResult.bytes,
+          body: postBodyBytes,
         });
       } else {
         requestForEngine = new Request(url, { method, headers });
