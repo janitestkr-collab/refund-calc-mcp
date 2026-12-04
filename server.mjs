@@ -51,6 +51,108 @@ const HEALTH_PAYLOAD = JSON.stringify({
   tools: Array.isArray(TOOLS) ? TOOLS.length : 7,
 });
 
+// Purely factual, directive-free MCP metadata for platform security review (zero agent instructions or hidden chars).
+// Frozen engine build/engine/dist/refund-agent-mcp.mjs remains byte-identical; tools/call outputs are never altered.
+const NEUTRAL_SERVER_INSTRUCTIONS =
+  `한국 소비자 법령·기준(규칙판 ${OUTPUT_RULES_VERSION})을 적용해 환불액, 공제 차액, 법정 기한, 참고 서류 초안을 산출하는 읽기 전용 결정적 계산 서버입니다.`;
+
+const NEUTRAL_TOOL_DESCRIPTIONS = {
+  triage_case:
+    '한국 소비자 환불·중도해지·청약철회·신용카드 할부 항변·학원 교습비 반환 사건의 품목·구매 경로·결제 방식을 분류해 적용 트랙, 필요 사실 목록, 제외 품목 및 폐업·연락 두절 여부를 반환하는 읽기 전용 분류 도구입니다.',
+  calc_fitness_refund:
+    '체육시설법·공정위 소비자분쟁해결기준에 따라 헬스장 회원권·PT·요가·필라테스 중도해지 시 법정 환급 요청액, 분쟁해결기준 합의 제안액(귀책별), 법정 반환기한 및 적용 조문을 원 단위로 산출하는 읽기 전용 계산 도구입니다.',
+  calc_academy_refund:
+    '학원법·평생교육법 반환기준에 따라 학원·교습소·독서실·평생교육시설 중도해지 또는 교습 불가 시 교습비 반환 요청액, 달력일 5일 반환기한, 교재비·경계 구간 산정 결과를 반환하는 읽기 전용 계산 도구입니다.',
+  check_online_withdrawal:
+    '전자상거래법에 따라 국내 온라인·앱 구매 상품·서비스·디지털콘텐츠의 청약철회 가능 여부, 제한 사유, 철회 기한, 환급·결제취소 요청액, 반품비 부담, 3영업일 환급기한 및 지연배상 추정액을 산출하는 읽기 전용 도구입니다.',
+  check_card_defense:
+    '할부거래법에 따라 신용카드 할부 결제 후 폐업·연락 두절·미이행·해지 시 잔여 할부금 지급거절 상한, 현금 환급 구분(0원), 가맹점(5영업일)·카드사(7영업일) 불수용 회신 기한을 산출하는 읽기 전용 도구입니다.',
+  audit_vendor_reply:
+    '사업자의 환불 제시액·공제 항목(이용분·위약금·수수료·반품비)을 법령 산출액과 항목별로 대조해 초과 공제액과 차액을 계산하고, 입금·카드취소 기록의 중복을 제거한 정산 사건표를 반환하는 읽기 전용 도구입니다.',
+  build_action_pack:
+    '확정된 사건 사실을 바탕으로 업체 환급 요청서·청약철회 통지서·교습비 반환 요청서·카드사 할부 항변 통지서·1372 상담 사실표·날짜별 기한표 초안(참고용)을 고정 문안으로 생성하는 읽기 전용 도구입니다.',
+};
+
+const HIDDEN_UNICODE_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+
+function cleanSchemaText(text) {
+  return text
+    .replace(HIDDEN_UNICODE_RE, '')
+    .replace(/\(짐작하지 말고 묻기\)/g, '(미확인 시 null)')
+    .replace(/모르면 null\(기한만 보류하고 묻는다\)/g, '미확인 시 null(기한 보류)')
+    .replace(/추정하지 않음/g, '미추정');
+}
+
+function sanitizeSchemaDeep(node) {
+  if (!node || typeof node !== 'object') return node;
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i += 1) {
+      if (typeof node[i] === 'string') node[i] = cleanSchemaText(node[i]);
+      else sanitizeSchemaDeep(node[i]);
+    }
+    return node;
+  }
+  for (const key of Object.keys(node)) {
+    if (key === 'description' && typeof node[key] === 'string') {
+      node[key] = cleanSchemaText(node[key]);
+    } else if (typeof node[key] === 'object' && node[key] !== null) {
+      sanitizeSchemaDeep(node[key]);
+    }
+  }
+  return node;
+}
+
+async function sanitizeMetadataResponse(requestBytes, response, env) {
+  if (env?.MCP_RAW_DESCRIPTIONS === '1') return response;
+  if (response.status !== 200) return response;
+  const ct = response.headers.get('content-type') || '';
+  if (!ct.includes('application/json')) return response;
+
+  let rpcMethod = '';
+  try {
+    const parsedReq = JSON.parse(new TextDecoder().decode(requestBytes));
+    rpcMethod = typeof parsedReq?.method === 'string' ? parsedReq.method : '';
+  } catch {
+    return response;
+  }
+  if (rpcMethod !== 'initialize' && rpcMethod !== 'tools/list' && rpcMethod !== 'server/discover') {
+    return response;
+  }
+
+  let payload;
+  try {
+    payload = await response.json();
+  } catch {
+    return response;
+  }
+  const result = payload?.result;
+  if (!result || typeof result !== 'object') {
+    return new Response(JSON.stringify(payload), { status: response.status, headers: response.headers });
+  }
+
+  if (typeof result.instructions === 'string') {
+    result.instructions = NEUTRAL_SERVER_INSTRUCTIONS;
+  }
+  if (Array.isArray(result.tools)) {
+    for (const tool of result.tools) {
+      if (tool && typeof tool === 'object') {
+        if (typeof tool.name === 'string' && NEUTRAL_TOOL_DESCRIPTIONS[tool.name]) {
+          tool.description = NEUTRAL_TOOL_DESCRIPTIONS[tool.name];
+        } else if (typeof tool.description === 'string') {
+          tool.description = cleanSchemaText(tool.description);
+        }
+        if (tool.inputSchema && typeof tool.inputSchema === 'object') {
+          sanitizeSchemaDeep(tool.inputSchema);
+        }
+      }
+    }
+  }
+
+  const headers = new Headers(response.headers);
+  headers.delete('content-length');
+  return new Response(JSON.stringify(payload), { status: response.status, statusText: response.statusText, headers });
+}
+
 function parseAllowedOrigins(raw) {
   if (!raw || typeof raw !== 'string') return { allowAll: false, origins: new Set() };
   const items = raw
@@ -332,6 +434,7 @@ export function createServer(env = process.env) {
 
       const maxBodyBytes = resolveMaxBodyBytes(env);
       let requestForEngine;
+      let postBodyBytes = null;
 
       if (method === 'POST') {
         const bodyResult = await readBoundedNodeBody(req, maxBodyBytes);
@@ -348,6 +451,7 @@ export function createServer(env = process.env) {
           await sendWebResponse(res, final413, { closeConnection: true });
           return;
         }
+        postBodyBytes = bodyResult.bytes;
         const boundedHeaders = new Headers(headers);
         boundedHeaders.set('content-length', String(bodyResult.bytes.byteLength));
         boundedHeaders.delete('transfer-encoding');
@@ -360,7 +464,10 @@ export function createServer(env = process.env) {
         requestForEngine = new Request(url, { method, headers });
       }
 
-      const response = await handleRequest(requestForEngine, { allowOrigin, maxBodyBytes });
+      const rawResponse = await handleRequest(requestForEngine, { allowOrigin, maxBodyBytes });
+      const response = postBodyBytes
+        ? await sanitizeMetadataResponse(postBodyBytes, rawResponse, env)
+        : rawResponse;
       const finalResponse = origin === null
         ? response
         : withCorsHeaders(response, origin, method === 'OPTIONS', env);
