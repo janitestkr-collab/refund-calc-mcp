@@ -34,6 +34,7 @@ const CANONICAL_INPUT_SUBSCHEMAS = {
   online: ORIGINAL_TOOL_SCHEMAS.get('check_online_withdrawal')?.properties?.input?.properties?.online ?? null,
   installment: ORIGINAL_TOOL_SCHEMAS.get('check_card_defense')?.properties?.input?.properties?.installment ?? null,
   kca: ORIGINAL_TOOL_SCHEMAS.get('triage_case')?.properties?.input?.properties?.kca ?? null,
+  calendar: ORIGINAL_TOOL_SCHEMAS.get('triage_case')?.properties?.calendar ?? null,
 };
 
 const LOCAL_ORIGIN = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/;
@@ -97,6 +98,57 @@ function isNullableSchema(schema) {
   return Boolean(schema && typeof schema === 'object' && (
     (Array.isArray(schema.type) && schema.type.includes('null')) || schema.nullable === true
   ));
+}
+
+function stripRequiredDeep(node) {
+  if (!node || typeof node !== 'object') return node;
+  if (Array.isArray(node)) {
+    for (const item of node) stripRequiredDeep(item);
+    return node;
+  }
+  delete node.required;
+  for (const key of Object.keys(node)) {
+    if (typeof node[key] === 'object' && node[key] !== null) {
+      stripRequiredDeep(node[key]);
+    }
+  }
+  return node;
+}
+
+function inlineBareObjectSubschemas(node, toolName) {
+  if (!node || typeof node !== 'object') return node;
+  if (Array.isArray(node)) {
+    for (const item of node) inlineBareObjectSubschemas(item, toolName);
+    return node;
+  }
+  if (node.properties && typeof node.properties === 'object') {
+    for (const [propKey, propSchema] of Object.entries(node.properties)) {
+      if (
+        propSchema &&
+        typeof propSchema === 'object' &&
+        !propSchema.properties &&
+        (propSchema.type === 'object' || (Array.isArray(propSchema.type) && propSchema.type.includes('object'))) &&
+        Object.prototype.hasOwnProperty.call(CANONICAL_INPUT_SUBSCHEMAS, propKey) &&
+        CANONICAL_INPUT_SUBSCHEMAS[propKey]
+      ) {
+        const cloned = structuredClone(CANONICAL_INPUT_SUBSCHEMAS[propKey]);
+        // Preserve nullable / description from the referencing property; Langflow drops fields on bare {type:"object"}.
+        if (propSchema.description) cloned.description = propSchema.description;
+        if (isNullableSchema(propSchema)) cloned.nullable = true;
+        // triage_case accepts partial input sub-objects; omit nested required lists there so Pydantic accepts partial facts.
+        if (toolName === 'triage_case' && propKey !== 'calendar' && propKey !== 'kca') {
+          stripRequiredDeep(cloned);
+        }
+        node.properties[propKey] = cloned;
+      } else if (propSchema && typeof propSchema === 'object') {
+        inlineBareObjectSubschemas(propSchema, toolName);
+      }
+    }
+  }
+  if (node.items && typeof node.items === 'object') {
+    inlineBareObjectSubschemas(node.items, toolName);
+  }
+  return node;
 }
 
 function sanitizeSchemaDeep(node) {
@@ -292,6 +344,7 @@ async function sanitizeMetadataResponse(requestBytes, response, env) {
           tool.description = cleanSchemaText(tool.description);
         }
         if (tool.inputSchema && typeof tool.inputSchema === 'object') {
+          inlineBareObjectSubschemas(tool.inputSchema, tool.name);
           sanitizeSchemaDeep(tool.inputSchema);
         }
       }
