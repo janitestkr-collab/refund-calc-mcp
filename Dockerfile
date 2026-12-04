@@ -1,6 +1,14 @@
 # Minimal non-root Node.js Streamable HTTP MCP server for Kakao Agent Builder Git-build hosting.
 # Expects staged repository layout: ./server.mjs and ./dist/refund-agent-mcp.mjs (0 npm dependencies).
-FROM node:22-alpine
+FROM node:24-alpine
+
+# Harden minimal runtime: patch Alpine OS packages and strip unused npm/yarn/corepack CLI trees
+# (server.mjs uses zero external npm packages; removing unused package managers eliminates bundled CVEs).
+RUN apk upgrade --no-cache \
+ && rm -rf /usr/local/lib/node_modules /opt/yarn* \
+           /usr/local/bin/npm /usr/local/bin/npx \
+           /usr/local/bin/yarn /usr/local/bin/yarnpkg \
+           /usr/local/bin/corepack
 
 WORKDIR /app
 
